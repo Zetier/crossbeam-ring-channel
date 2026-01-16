@@ -1,5 +1,8 @@
 use std::{
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -9,7 +12,12 @@ use crossbeam_channel::{
 use crossbeam_queue::ArrayQueue;
 
 #[derive(Debug)]
-struct Alive;
+struct SenderAlive {
+    count: AtomicUsize,
+}
+
+#[derive(Debug)]
+struct ReceiverAlive;
 
 /// Shared ring-buffer state for the sender/receiver halves.
 #[derive(Debug)]
@@ -34,11 +42,11 @@ struct Shared<T> {
 /// assert_eq!(rx.recv().unwrap(), 2);
 /// assert_eq!(rx.recv().unwrap(), 3);
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct RingSender<T> {
     shared: Arc<Shared<T>>,
-    receiver_alive: Weak<Alive>,
-    sender_alive: Arc<Alive>,
+    receiver_alive: Weak<ReceiverAlive>,
+    sender_alive: Arc<SenderAlive>,
 }
 
 /// Receiver half of the ring-buffer channel.
@@ -55,13 +63,24 @@ pub struct RingSender<T> {
 #[derive(Clone, Debug)]
 pub struct RingReceiver<T> {
     shared: Arc<Shared<T>>,
-    sender_alive: Weak<Alive>,
-    _receiver_alive: Arc<Alive>,
+    sender_alive: Weak<SenderAlive>,
+    _receiver_alive: Arc<ReceiverAlive>,
+}
+
+impl<T> Clone for RingSender<T> {
+    fn clone(&self) -> Self {
+        self.sender_alive.count.fetch_add(1, Ordering::Relaxed);
+        Self {
+            shared: Arc::clone(&self.shared),
+            receiver_alive: self.receiver_alive.clone(),
+            sender_alive: Arc::clone(&self.sender_alive),
+        }
+    }
 }
 
 impl<T> Drop for RingSender<T> {
     fn drop(&mut self) {
-        if Arc::strong_count(&self.sender_alive) == 1 {
+        if self.sender_alive.count.fetch_sub(1, Ordering::AcqRel) == 1 {
             // Wake any blocked receivers so they can observe disconnection.
             let _ = self.shared.ready_tx.try_send(());
         }
@@ -161,7 +180,7 @@ impl<T> RingSender<T> {
 }
 
 impl<T> RingReceiver<T> {
-    fn is_sender_alive(&self) -> bool {
+    pub(crate) fn is_sender_alive(&self) -> bool {
         self.sender_alive.upgrade().is_some()
     }
 
@@ -350,8 +369,10 @@ pub fn ring_bounded<T>(size: usize) -> (RingSender<T>, RingReceiver<T>) {
         ready_tx,
         ready_rx,
     });
-    let sender_alive = Arc::new(Alive);
-    let receiver_alive = Arc::new(Alive);
+    let sender_alive = Arc::new(SenderAlive {
+        count: AtomicUsize::new(1),
+    });
+    let receiver_alive = Arc::new(ReceiverAlive);
 
     (
         RingSender {
@@ -369,8 +390,7 @@ pub fn ring_bounded<T>(size: usize) -> (RingSender<T>, RingReceiver<T>) {
 
 #[cfg(test)]
 mod tests {
-    use std::thread;
-    use std::time::Duration;
+    use std::{sync::atomic::Ordering, thread, time::Duration};
 
     use super::*;
 
@@ -496,5 +516,22 @@ mod tests {
 
         assert_eq!(rx.recv().unwrap(), 8);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn sender_alive_count_tracks_clones() {
+        let (tx, _rx) = ring_bounded::<i32>(1);
+        assert_eq!(tx.sender_alive.count.load(Ordering::Relaxed), 1);
+        let tx2 = tx.clone();
+        assert_eq!(tx.sender_alive.count.load(Ordering::Relaxed), 2);
+        drop(tx2);
+        assert_eq!(tx.sender_alive.count.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "Spurious wakeup on select while senders are alive.")]
+    fn select_complete_recv_panics_on_spurious_token() {
+        let (_tx, rx) = ring_bounded::<i32>(1);
+        let _ = crate::SelectRecvAdapter::complete_recv(&rx, Ok(()));
     }
 }

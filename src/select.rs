@@ -404,6 +404,13 @@ pub trait SelectSend<'a, T> {
 pub trait SelectedRecv<T> {
     /// Completes a selected receive operation.
     ///
+    /// # Panics
+    ///
+    /// When used with `RingReceiver`, this panics if the selector reports the
+    /// receiver as ready but the ring buffer has no message while senders are
+    /// still alive. This indicates a violation of the internal readiness
+    /// signaling invariant.
+    ///
     /// ```rust
     /// use crossbeam_ring_channel::{ring_bounded, Select, SelectedRecv};
     ///
@@ -459,6 +466,13 @@ pub trait SelectRecvAdapter<T> {
     type Ready;
 
     fn ready_rx(&self) -> &Receiver<Self::Ready>;
+
+    /// Completes a receive after a `select!` readiness notification.
+    ///
+    /// # Panics
+    ///
+    /// For `RingReceiver`, this panics if a readiness notification is observed
+    /// but the ring buffer is empty while senders are still alive.
     fn complete_recv(&self, res: Result<Self::Ready, RecvError>) -> Result<T, RecvError>;
 }
 
@@ -473,7 +487,13 @@ impl<T> SelectRecvAdapter<T> for RingReceiver<T> {
         res?;
         match self.queue().pop() {
             Some(msg) => Ok(msg),
-            None => self.recv(),
+            None => {
+                if !self.is_sender_alive() && self.is_empty() {
+                    Err(RecvError)
+                } else {
+                    unreachable!("Spurious wakeup on select while senders are alive.")
+                }
+            }
         }
     }
 }
@@ -551,7 +571,13 @@ impl<T> SelectedRecv<T> for RingReceiver<T> {
                 let _ = inner.recv(rx.ready_rx());
                 match rx.queue().pop() {
                     Some(msg) => Ok(msg),
-                    None => rx.recv(),
+                    None => {
+                        if !rx.is_sender_alive() && rx.is_empty() {
+                            Err(RecvError)
+                        } else {
+                            unreachable!("Spurious wakeup on select while senders are alive.")
+                        }
+                    }
                 }
             }
             _ => panic!("selected operation is not a ring recv"),
