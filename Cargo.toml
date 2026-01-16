@@ -1,0 +1,18 @@
+[package]
+name = "crossbeam-ring-channel"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Ring-buffer channel with crossbeam-channel compatible select!"
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Zetier/crossbeam-ring-channel"
+documentation = "https://docs.rs/crossbeam-ring-channel"
+keywords = ["channel", "concurrency", "crossbeam", "ring-buffer", "select"]
+categories = ["concurrency", "data-structures"]
+exclude = ["target", ".github", "Cargo.lock"]
+authors = ["Zetier, Inc."]
+
+[dependencies]
+crossbeam-channel = "0.5"
+crossbeam-queue = "0.3"
