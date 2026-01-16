@@ -1,5 +1,4 @@
-use std::thread;
-use std::time::Duration;
+use std::{thread, time::Duration};
 
 use crossbeam_channel::unbounded;
 use crossbeam_ring_channel::{Select, ring_bounded, select, select_biased};
