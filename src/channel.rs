@@ -364,10 +364,7 @@ pub fn ring_bounded<T>(size: usize) -> (RingSender<T>, RingReceiver<T>) {
     let queue = ArrayQueue::new(size);
     let (ready_tx, ready_rx) = bounded(size);
 
-    let shared = Arc::new(Shared {
-        queue,
-        ready_rx,
-    });
+    let shared = Arc::new(Shared { queue, ready_rx });
     let sender_alive = Arc::new(SenderAlive {
         count: AtomicUsize::new(1),
         ready_tx,
@@ -491,14 +488,8 @@ mod tests {
         thread::sleep(Duration::from_millis(10));
         drop(tx);
 
-        assert_eq!(
-            handle1.join().unwrap(),
-            Err(RecvTimeoutError::Disconnected)
-        );
-        assert_eq!(
-            handle2.join().unwrap(),
-            Err(RecvTimeoutError::Disconnected)
-        );
+        assert_eq!(handle1.join().unwrap(), Err(RecvTimeoutError::Disconnected));
+        assert_eq!(handle2.join().unwrap(), Err(RecvTimeoutError::Disconnected));
     }
 
     #[test]
