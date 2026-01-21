@@ -14,6 +14,7 @@ use crossbeam_queue::ArrayQueue;
 #[derive(Debug)]
 struct SenderAlive {
     count: AtomicUsize,
+    ready_tx: Sender<()>,
 }
 
 #[derive(Debug)]
@@ -23,7 +24,6 @@ struct ReceiverAlive;
 #[derive(Debug)]
 struct Shared<T> {
     queue: ArrayQueue<T>,
-    ready_tx: Sender<()>,
     ready_rx: Receiver<()>,
 }
 
@@ -80,10 +80,7 @@ impl<T> Clone for RingSender<T> {
 
 impl<T> Drop for RingSender<T> {
     fn drop(&mut self) {
-        if self.sender_alive.count.fetch_sub(1, Ordering::AcqRel) == 1 {
-            // Wake any blocked receivers so they can observe disconnection.
-            let _ = self.shared.ready_tx.try_send(());
-        }
+        let _ = self.sender_alive.count.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -172,7 +169,7 @@ impl<T> RingSender<T> {
         let evicted = self.shared.queue.force_push(msg);
         if evicted.is_none() {
             // Token count tracks available items; this should not block.
-            let _ = self.shared.ready_tx.try_send(());
+            let _ = self.sender_alive.ready_tx.try_send(());
         }
 
         Ok(())
@@ -262,9 +259,10 @@ impl<T> RingReceiver<T> {
                     Some(msg) => return Ok(msg),
                     None => continue,
                 },
-                Err(_) => unreachable!(
-                    "ready_rx disconnected: internal readiness channel should be held by Shared"
-                ),
+                Err(_) => match self.shared.queue.pop() {
+                    Some(msg) => return Ok(msg),
+                    None => return Err(RecvError),
+                },
             }
         }
     }
@@ -290,9 +288,10 @@ impl<T> RingReceiver<T> {
                     Err(TryRecvError::Empty)
                 }
             }
-            Err(TryRecvError::Disconnected) => unreachable!(
-                "ready_rx disconnected: internal readiness channel should be held by Shared"
-            ),
+            Err(TryRecvError::Disconnected) => match self.shared.queue.pop() {
+                Some(msg) => Ok(msg),
+                None => Err(TryRecvError::Disconnected),
+            },
         }
     }
 
@@ -324,9 +323,10 @@ impl<T> RingReceiver<T> {
                     None => continue,
                 },
                 Err(RecvTimeoutError::Timeout) => return Err(RecvTimeoutError::Timeout),
-                Err(RecvTimeoutError::Disconnected) => unreachable!(
-                    "ready_rx disconnected: internal readiness channel should be held by Shared"
-                ),
+                Err(RecvTimeoutError::Disconnected) => match self.shared.queue.pop() {
+                    Some(msg) => return Ok(msg),
+                    None => return Err(RecvTimeoutError::Disconnected),
+                },
             }
         }
     }
@@ -366,11 +366,11 @@ pub fn ring_bounded<T>(size: usize) -> (RingSender<T>, RingReceiver<T>) {
 
     let shared = Arc::new(Shared {
         queue,
-        ready_tx,
         ready_rx,
     });
     let sender_alive = Arc::new(SenderAlive {
         count: AtomicUsize::new(1),
+        ready_tx,
     });
     let receiver_alive = Arc::new(ReceiverAlive);
 
@@ -458,7 +458,6 @@ mod tests {
     fn try_recv_disconnected_when_no_senders() {
         let (tx, rx) = ring_bounded::<i32>(1);
         drop(tx);
-        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
         assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
     }
 
@@ -477,6 +476,27 @@ mod tests {
         drop(tx);
         assert_eq!(
             rx.recv_timeout(Duration::from_millis(20)),
+            Err(RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn recv_timeout_disconnect_wakes_all_receivers() {
+        let (tx, rx) = ring_bounded::<i32>(1);
+        let rx2 = rx.clone();
+
+        let handle1 = thread::spawn(move || rx.recv_timeout(Duration::from_millis(50)));
+        let handle2 = thread::spawn(move || rx2.recv_timeout(Duration::from_millis(50)));
+
+        thread::sleep(Duration::from_millis(10));
+        drop(tx);
+
+        assert_eq!(
+            handle1.join().unwrap(),
+            Err(RecvTimeoutError::Disconnected)
+        );
+        assert_eq!(
+            handle2.join().unwrap(),
             Err(RecvTimeoutError::Disconnected)
         );
     }
@@ -503,6 +523,20 @@ mod tests {
         let (tx1, _rx1) = ring_bounded::<i32>(1);
         let (tx2, _rx2) = ring_bounded::<i32>(1);
         assert!(!tx1.same_channel(&tx2));
+    }
+
+    #[test]
+    fn receiver_same_channel_true_for_clones() {
+        let (_tx, rx) = ring_bounded::<i32>(1);
+        let rx2 = rx.clone();
+        assert!(rx.same_channel(&rx2));
+    }
+
+    #[test]
+    fn receiver_same_channel_false_for_other() {
+        let (_tx1, rx1) = ring_bounded::<i32>(1);
+        let (_tx2, rx2) = ring_bounded::<i32>(1);
+        assert!(!rx1.same_channel(&rx2));
     }
 
     #[test]
